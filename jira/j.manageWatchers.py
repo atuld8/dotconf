@@ -10,17 +10,18 @@ JQL queries, file input, and command-line arguments.
 AVAILABLE WATCHER FIELDS
 ================================================================================
 
-  Alias                        Field ID              Description
-  -------------------------    ------------------    -------------------------
-  W, watchers                  watches               Built-in Jira Watchers
-  IW, issue-watchers,          customfield_33411     Issue Watchers
+  Alias                        Display Name                   Notes
+  -------------------------    -----------------------------  -------------------------
+  W, watchers                  Watchers                       Built-in Jira Watchers
+  IW, issue-watchers,          Issue Watchers                 Multi-user picker
     "Issue Watchers"
-  SIW, "Security Issue         customfield_33432     Security Issue Watchers
-    Watchers"                                          (default)
-  WG, watcher-groups,          customfield_33462     Watcher Groups
+  SIW, "Security Issue         Security Issue Watchers        Multi-user picker (default)
+    Watchers"
+  WG, watcher-groups,          Watcher Groups                 Multi-group picker
     "Watcher Groups"
 
-  Use -W to list fields, or --custom-field for unlisted fields.
+  Use -W to list fields (resolves live field IDs from Jira), or --custom-field.
+  Field IDs are discovered at runtime by display name (Cloud and Server/DC).
   Aliases are case-insensitive. Full names must be quoted.
 
 ================================================================================
@@ -176,42 +177,111 @@ except RuntimeError as _cfg_exc:
 # ---------------------------------------------------------------------------
 # Watcher Field Configuration
 # ---------------------------------------------------------------------------
-# Define available watcher fields with aliases.
-# Format: 'alias': ('field_id', 'Description')
+# Aliases map to Jira *display names*. Field IDs are resolved at runtime from
+# GET /rest/api/2/field so Cloud vs Server/DC remapping does not need hardcoding.
+#
+# Built-in Watchers always use system id "watches" (Watcher API).
+# Custom fields use bulk update via the issue edit API.
 #
 # To add a new field:
-#   'myalias': ('customfield_XXXXX', 'My Field Description'),
-#
-# The 'watches' field uses Jira's built-in Watchers API (individual add/remove).
-# Custom fields use bulk update via the issue edit API.
+#   'myalias': 'Exact Jira Field Display Name',
 # ---------------------------------------------------------------------------
 
-WATCHER_FIELDS = {
-    # Built-in Jira Watchers (uses /rest/api/2/issue/{key}/watchers endpoint)
-    # Aliases: Watchers, watchers, W
-    'watchers': ('watches', 'Watchers'),
-    'w': ('watches', 'Watchers'),
+_WATCHER_FIELD_NAMES: Dict[str, str] = {
+    # Built-in Jira Watchers
+    'watchers': 'Watchers',
+    'w': 'Watchers',
 
-    # Issue Watchers - custom user picker field
-    # Aliases: Issue Watchers, issue-watchers, IW
-    'issue watchers': ('customfield_33411', 'Issue Watchers'),
-    'issue-watchers': ('customfield_33411', 'Issue Watchers'),
-    'iw': ('customfield_33411', 'Issue Watchers'),
+    # Issue Watchers - custom multi-user picker
+    'issue watchers': 'Issue Watchers',
+    'issue-watchers': 'Issue Watchers',
+    'iw': 'Issue Watchers',
 
-    # Security Issue Watchers - custom user picker field (DEFAULT)
-    # Aliases: Security Issue Watchers, SIW
-    'security issue watchers': ('customfield_33432', 'Security Issue Watchers'),
-    'siw': ('customfield_33432', 'Security Issue Watchers'),
+    # Security Issue Watchers - custom multi-user picker (DEFAULT)
+    'security issue watchers': 'Security Issue Watchers',
+    'siw': 'Security Issue Watchers',
 
-    # Watcher Groups - custom user picker field
-    # Aliases: Watcher Groups, watcher-groups, WG
-    'watcher groups': ('customfield_33462', 'Watcher Groups'),
-    'watcher-groups': ('customfield_33462', 'Watcher Groups'),
-    'wg': ('customfield_33462', 'Watcher Groups'),
+    # Watcher Groups - custom multi-group picker
+    'watcher groups': 'Watcher Groups',
+    'watcher-groups': 'Watcher Groups',
+    'wg': 'Watcher Groups',
 }
+
+# System field id for built-in watchers (never a customfield_*)
+_BUILTIN_WATCHERS_ID = 'watches'
+_BUILTIN_WATCHERS_NAME = 'Watchers'
 
 # Default watcher field when -w is not specified
 DEFAULT_WATCHER_FIELD = 'siw'
+
+
+def _format_field_aliases(aliases: List[str]) -> str:
+    """Pretty-print aliases for -W output."""
+    formatted = []
+    for a in sorted(aliases, key=len):
+        if ' ' in a:
+            formatted.append(f'"{a}"')
+        elif len(a) <= 3:
+            formatted.append(a.upper())
+        else:
+            formatted.append(a)
+    return ', '.join(formatted)
+
+
+def resolve_watcher_fields(
+    client: "JiraClient",
+    *,
+    required_names: Optional[Set[str]] = None,
+) -> Dict[str, Tuple[str, str]]:
+    """
+    Resolve alias -> (field_id, display_name) against the live Jira field catalog.
+
+    Built-in Watchers maps to system id 'watches'. Custom fields are matched by
+    exact display name (case-insensitive).
+
+    If required_names is set, exit when any of those display names cannot be
+    resolved. Otherwise missing fields are omitted (with a stderr warning).
+    """
+    catalog = client.get_fields_by_name()
+    resolved: Dict[str, Tuple[str, str]] = {}
+    missing: List[str] = []
+
+    for alias, display_name in _WATCHER_FIELD_NAMES.items():
+        if display_name == _BUILTIN_WATCHERS_NAME:
+            resolved[alias] = (_BUILTIN_WATCHERS_ID, display_name)
+            continue
+
+        key = display_name.lower()
+        match = catalog.get(key)
+        if not match:
+            if display_name not in missing:
+                missing.append(display_name)
+            continue
+        resolved[alias] = (match['id'], match['name'])
+
+    if missing:
+        needed = {n.lower() for n in (required_names or set())}
+        blocking = [n for n in missing if n.lower() in needed] if needed else []
+        if blocking:
+            print(
+                "Error: Could not resolve watcher field(s) on this Jira host by name:",
+                file=sys.stderr,
+            )
+            for name in blocking:
+                print(f"  - {name}", file=sys.stderr)
+            print(
+                "Check the field name in Jira admin, or pass --custom-field ID.",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+        print(
+            "Warning: watcher field(s) not found on this Jira host "
+            "(aliases for these names will be unavailable): "
+            + ", ".join(missing),
+            file=sys.stderr,
+        )
+
+    return resolved
 
 # Issue key pattern (e.g., PROJ-1234)
 ISSUE_PATTERN = re.compile(r'^[A-Z]+-\d+$', re.IGNORECASE)
@@ -232,6 +302,7 @@ class JiraClient:
         self.timeout = timeout
         self.headers = dict(cfg.headers)
         self.headers['Connection'] = 'close'
+        self._fields_by_name: Optional[Dict[str, Dict[str, str]]] = None
 
     def _is_transient_error(self, exc: Exception) -> bool:
         """Check if error is transient and retryable."""
@@ -278,6 +349,39 @@ class JiraClient:
         print(f"\nError: {operation} failed (HTTP {response.status_code}): {reason}",
               file=sys.stderr)
         sys.exit(1)
+
+    def get_fields_by_name(self) -> Dict[str, Dict[str, str]]:
+        """
+        Return a lowercased display-name -> {id, name} map from /rest/api/2/field.
+
+        Cached per client instance. If multiple fields share a name, prefer a
+        custom field over a system field.
+        """
+        if self._fields_by_name is not None:
+            return self._fields_by_name
+
+        url = f"{self.base_url}/rest/api/2/field"
+        response = self._request_with_retry('GET', url, operation='List Jira fields')
+        self._friendly_check(response, 'List Jira fields')
+
+        by_name: Dict[str, Dict[str, str]] = {}
+        for field in response.json() or []:
+            name = (field.get('name') or '').strip()
+            field_id = (field.get('id') or '').strip()
+            if not name or not field_id:
+                continue
+            key = name.lower()
+            entry = {'id': field_id, 'name': name}
+            existing = by_name.get(key)
+            if existing is None:
+                by_name[key] = entry
+                continue
+            # Prefer customfield_* when names collide with system fields.
+            if field_id.startswith('customfield_') and not existing['id'].startswith('customfield_'):
+                by_name[key] = entry
+
+        self._fields_by_name = by_name
+        return by_name
 
     def get_issue(self, issue_key: str, fields: Optional[List[str]] = None) -> Optional[Dict]:
         """Fetch a single issue by key."""
@@ -384,11 +488,17 @@ class JiraClient:
         return data.get('watchers', [])
 
     def add_builtin_watcher(self, issue_key: str, username: str) -> bool:
-        """Add a watcher using the built-in watchers API."""
+        """Add a watcher using the built-in watchers API.
+
+        Cloud expects accountId; Server/DC expects username.
+        """
         url = f"{self.base_url}/rest/api/2/issue/{issue_key}/watchers"
-        # The API expects just the username as a JSON string
+        identity = username
+        if self.cfg.is_cloud:
+            user = self.get_user(username)
+            identity = (user or {}).get('accountId') or username
         response = self._request_with_retry(
-            'POST', url, data=json.dumps(username),
+            'POST', url, data=json.dumps(identity),
             operation=f'Add watcher {username} to {issue_key}'
         )
         if response.status_code in (200, 204):
@@ -398,9 +508,17 @@ class JiraClient:
         return False
 
     def remove_builtin_watcher(self, issue_key: str, username: str) -> bool:
-        """Remove a watcher using the built-in watchers API."""
+        """Remove a watcher using the built-in watchers API.
+
+        Cloud uses accountId query param; Server/DC uses username.
+        """
         url = f"{self.base_url}/rest/api/2/issue/{issue_key}/watchers"
-        params = {'username': username}
+        if self.cfg.is_cloud:
+            user = self.get_user(username)
+            account_id = (user or {}).get('accountId') or username
+            params = {'accountId': account_id}
+        else:
+            params = {'username': username}
         response = self._request_with_retry(
             'DELETE', url, params=params,
             operation=f'Remove watcher {username} from {issue_key}'
@@ -416,6 +534,69 @@ class JiraClient:
 # Watcher Management
 # ---------------------------------------------------------------------------
 
+def _user_label(user: Any) -> str:
+    """Human-readable label for a Jira user object (Cloud or Server)."""
+    if user is None:
+        return ""
+    if isinstance(user, str):
+        return user
+    if not isinstance(user, dict):
+        return str(user)
+    for key in ("displayName", "name", "emailAddress", "accountId", "value", "key"):
+        val = user.get(key)
+        if val:
+            return str(val)
+    return ""
+
+
+def _user_match_tokens(user: Any) -> Set[str]:
+    """Lowercased identity tokens used to match users across Cloud/Server."""
+    tokens: Set[str] = set()
+    if user is None:
+        return tokens
+    if isinstance(user, str):
+        if user.strip():
+            tokens.add(user.strip().lower())
+        return tokens
+    if not isinstance(user, dict):
+        return tokens
+    for key in ("accountId", "name", "key", "emailAddress", "displayName", "value"):
+        val = user.get(key)
+        if val:
+            tokens.add(str(val).strip().lower())
+    return tokens
+
+
+def _normalize_watcher_list(raw: Any) -> List[Any]:
+    """Normalize custom-field / watches payloads into a list of watcher entries."""
+    if raw is None:
+        return []
+    if isinstance(raw, list):
+        return raw
+    if isinstance(raw, dict):
+        nested = raw.get("watchers")
+        if isinstance(nested, list):
+            return nested
+        return [raw]
+    return []
+
+
+def _watcher_update_payload(user: Dict[str, Any], *, is_cloud: bool) -> Dict[str, Any]:
+    """Build the minimal user object Jira accepts when writing a watcher field."""
+    if is_cloud:
+        account_id = user.get("accountId")
+        if account_id:
+            return {"accountId": account_id}
+        # Force mode / unresolved Cloud identity: keep whatever we have.
+        if user.get("name"):
+            return {"name": user.get("name")}
+        return user
+    name = user.get("name")
+    if name:
+        return {"name": name}
+    return user
+
+
 class WatcherManager:
     """Manage issue watchers for configurable custom fields."""
 
@@ -425,6 +606,7 @@ class WatcherManager:
         self._user_cache: Dict[str, Optional[Dict]] = {}
         # Check if using built-in watchers field
         self.is_builtin = (custom_field == 'watches')
+        self.is_cloud = bool(getattr(getattr(client, "cfg", None), "is_cloud", False))
 
     def get_user_details(self, username: str) -> Optional[Dict]:
         """Get user details with caching."""
@@ -432,24 +614,38 @@ class WatcherManager:
             self._user_cache[username] = self.client.get_user(username)
         return self._user_cache[username]
 
-    def get_watchers(self, issue_key: str) -> List[Dict]:
+    def get_watchers(self, issue_key: str) -> List[Any]:
         """Get current watchers for an issue."""
         if self.is_builtin:
             # Use built-in watchers API
-            return self.client.get_builtin_watchers(issue_key)
+            return _normalize_watcher_list(self.client.get_builtin_watchers(issue_key))
         else:
             # Use custom field
             issue = self.client.get_issue(issue_key, fields=[self.custom_field])
             if not issue:
                 print(f"Warning: Issue {issue_key} not found", file=sys.stderr)
                 return []
-            watchers = issue.get('fields', {}).get(self.custom_field) or []
+            raw = issue.get('fields', {}).get(self.custom_field)
+            watchers = _normalize_watcher_list(raw)
+            if raw is not None and not isinstance(raw, list) and not (
+                isinstance(raw, dict) and isinstance(raw.get("watchers"), list)
+            ):
+                print(
+                    f"Warning: {issue_key} field {self.custom_field} has unexpected type "
+                    f"{type(raw).__name__}; normalized to {len(watchers)} entr(y/ies).",
+                    file=sys.stderr,
+                )
             return watchers
 
     def get_watcher_names(self, issue_key: str) -> List[str]:
-        """Get current watcher names for an issue."""
+        """Get current watcher display labels for an issue."""
         watchers = self.get_watchers(issue_key)
-        return [w.get('name', w.get('displayName', '')) for w in watchers]
+        labels = []
+        for watcher in watchers:
+            label = _user_label(watcher)
+            if label:
+                labels.append(label)
+        return labels
 
     def update_watchers(self, issue_key: str, watchers: List[Dict], dry_run: bool = False) -> bool:
         """Update watchers for an issue."""
@@ -500,21 +696,26 @@ class WatcherManager:
         Returns (updated_list, list_of_added_users).
         If force=True, skip user validation (for groups/DLs).
         """
-        watcher_names = {w.get('name', '').lower() for w in watcher_list}
+        existing_tokens: Set[str] = set()
+        for watcher in watcher_list:
+            existing_tokens.update(_user_match_tokens(watcher))
         added = []
-        result = watcher_list[:]
+        result = list(watcher_list)
 
         for username in users_to_add:
             if force:
-                # Skip validation, create minimal user dict
-                if username.lower() in watcher_names:
+                if username.lower() in existing_tokens:
                     if verbose:
                         print(f"  {username} already in watcher list")
                     continue
                 if verbose:
                     print(f"  Adding {username} (force mode)")
-                result.append({'name': username})
-                watcher_names.add(username.lower())
+                payload = (
+                    {"accountId": username} if self.is_cloud and len(username) > 20
+                    else {"name": username}
+                )
+                result.append(payload)
+                existing_tokens.add(username.lower())
                 added.append(username)
             else:
                 user = self.get_user_details(username)
@@ -522,16 +723,18 @@ class WatcherManager:
                     print(f"Warning: User '{username}' not found, skipping", file=sys.stderr)
                     continue
 
-                if user.get('name', '').lower() in watcher_names:
+                user_tokens = _user_match_tokens(user)
+                if user_tokens & existing_tokens:
                     if verbose:
-                        print(f"  {user.get('name')} already in watcher list")
+                        print(f"  {_user_label(user)} already in watcher list")
                     continue
 
                 if verbose:
-                    print(f"  Adding {user.get('name')}")
+                    print(f"  Adding {_user_label(user)}")
+                # Keep full user object for local labels; write path strips identity.
                 result.append(user)
-                watcher_names.add(user.get('name', '').lower())
-                added.append(username)
+                existing_tokens.update(user_tokens)
+                added.append(_user_label(user) or username)
 
         return result, added
 
@@ -543,27 +746,28 @@ class WatcherManager:
         """
         removed = []
 
-        # Build lookup of users to remove
+        # Build lookup of users to remove (Cloud: accountId; Server: name)
         remove_urls = set()
-        remove_names = set()
+        remove_tokens: Set[str] = set()
         for username in users_to_remove:
             user = self.get_user_details(username)
             if user:
-                remove_urls.add(user.get('self'))
-                remove_names.add(user.get('name', '').lower())
+                if user.get('self'):
+                    remove_urls.add(user.get('self'))
+                remove_tokens.update(_user_match_tokens(user))
             else:
-                # Try matching by name directly
-                remove_names.add(username.lower())
+                remove_tokens.add(username.lower())
 
         result = []
         for watcher in watcher_list:
-            watcher_url = watcher.get('self')
-            watcher_name = watcher.get('name', '')
+            watcher_url = watcher.get('self') if isinstance(watcher, dict) else None
+            watcher_tokens = _user_match_tokens(watcher)
+            watcher_label = _user_label(watcher)
 
-            if watcher_url in remove_urls or watcher_name.lower() in remove_names:
+            if (watcher_url and watcher_url in remove_urls) or (watcher_tokens & remove_tokens):
                 if verbose:
-                    print(f"  Removing {watcher_name}")
-                removed.append(watcher_name)
+                    print(f"  Removing {watcher_label or next(iter(watcher_tokens), '?')}")
+                removed.append(watcher_label or next(iter(watcher_tokens), ''))
             else:
                 result.append(watcher)
 
@@ -578,17 +782,21 @@ class WatcherManager:
         result = []
         for username in users:
             if force:
-                # Skip validation, create minimal user dict
                 if verbose:
                     print(f"  Setting {username} (force mode)")
-                result.append({'name': username})
+                payload = (
+                    {"accountId": username} if self.is_cloud and len(username) > 20
+                    else {"name": username}
+                )
+                result.append(payload)
             else:
                 user = self.get_user_details(username)
                 if not user:
                     print(f"Warning: User '{username}' not found, skipping", file=sys.stderr)
                     continue
                 if verbose:
-                    print(f"  Setting {user.get('name')}")
+                    print(f"  Setting {_user_label(user)}")
+                # Keep full user object for local labels; write path strips identity.
                 result.append(user)
         return result
 
@@ -696,7 +904,7 @@ def print_watchers_table(results: List[Dict], output_file: Optional[str] = None,
         table.max_width[field_name] = max_width
 
         for r in results:
-            watchers_str = ', '.join(sorted(r['watchers']))
+            watchers_str = ', '.join(sorted(r['watchers'])) if r['watchers'] else '(none)'
             # Wrap long lines
             if len(watchers_str) > max_width:
                 wrapped = textwrap.fill(watchers_str, width=max_width)
@@ -709,7 +917,7 @@ def print_watchers_table(results: List[Dict], output_file: Optional[str] = None,
         print(f"{'Issue Key':<15} {field_name:<60} {'Count'}")
         print("-" * 80)
         for r in results:
-            watchers_str = ', '.join(sorted(r['watchers']))
+            watchers_str = ', '.join(sorted(r['watchers'])) if r['watchers'] else '(none)'
             if len(watchers_str) > 55:
                 watchers_str = watchers_str[:52] + '...'
             print(f"{r['key']:<15} {watchers_str:<60} {r['count']}")
@@ -789,9 +997,18 @@ def cmd_list_watchers(client: JiraClient, issue_keys: List[str],
         futures = {executor.submit(fetch_watchers, key): key for key in issue_keys}
         for future in as_completed(futures):
             key = futures[future]
+            try:
+                result = future.result()
+            except Exception as exc:
+                print(f"Error fetching watchers for {key}: {exc}", file=sys.stderr)
+                result = {'key': key, 'watchers': [], 'count': 0}
             if not quiet:
-                print(f"Fetched watchers for {key}", file=sys.stderr)
-            results.append(future.result())
+                count = result.get('count', 0)
+                print(
+                    f"Fetched watchers for {key} ({count})",
+                    file=sys.stderr,
+                )
+            results.append(result)
 
     # Sort results to maintain original order
     key_order = {key: i for i, key in enumerate(issue_keys)}
@@ -842,7 +1059,7 @@ def cmd_update_watchers(client: JiraClient, issue_keys: List[str],
 
         # Get current watchers
         current_watchers = manager.get_watchers(key)
-        before_names = [w.get('name', w.get('displayName', '')) for w in current_watchers]
+        before_names = [label for label in (_user_label(w) for w in current_watchers) if label]
 
         if is_builtin:
             # Built-in watchers: handle add/remove individually
@@ -916,20 +1133,37 @@ def cmd_update_watchers(client: JiraClient, issue_keys: List[str],
                 else:
                     added = []
 
-            after_names = [w.get('name', '') for w in final_watchers]
+            # Cloud user objects use displayName/accountId, not Server "name".
+            after_names = [
+                label for label in (_user_label(w) for w in final_watchers) if label
+            ]
 
             print(f"\nBefore: {before_names}")
             print(f"After:  {after_names}")
 
-            # Check if update needed
-            if set(before_names) == set(after_names):
+            # Prefer add/remove deltas for no-op detection; name-set compare is a
+            # fallback for set-mode (and avoids false updates when Cloud labels
+            # differ from accountId-only write payloads).
+            if set_users is not None:
+                no_change = set(before_names) == set(after_names)
+            else:
+                no_change = not added and not removed
+
+            if no_change:
                 status = "No changes"
                 print(f"\nStatus: {status}")
             elif dry_run:
                 status = "Dry run (not updated)"
                 print(f"\nStatus: {status}")
             else:
-                success = manager.update_watchers(key, final_watchers)
+                # Write minimal Cloud/Server identity objects; keep full objects
+                # only for local Before/After labeling above.
+                write_payload = [
+                    _watcher_update_payload(w, is_cloud=manager.is_cloud)
+                    if isinstance(w, dict) else w
+                    for w in final_watchers
+                ]
+                success = manager.update_watchers(key, write_payload)
                 status = "Updated" if success else "Failed"
                 print(f"\nStatus: {status}")
 
@@ -1080,58 +1314,63 @@ def main():
     args = parse_args()
     print(f"[CMD] {' '.join(sys.argv)}", file=sys.stderr)
 
-    # Handle --list-fields early (no env vars needed)
-    if args.list_fields:
-        print()
-        print("=" * 78)
-        print("AVAILABLE WATCHER FIELDS")
-        print("=" * 78)
-        print()
-        print(f"  {'Alias':<35} {'Field ID':<22} Description")
-        print(f"  {'-'*33:<35} {'-'*20:<22} {'-'*20}")
-
-        # Group by custom field ID to show aliases
-        by_field = {}
-        for alias, (field_id, desc) in WATCHER_FIELDS.items():
-            if field_id not in by_field:
-                by_field[field_id] = {'desc': desc, 'aliases': []}
-            by_field[field_id]['aliases'].append(alias)
-
-        for field_id, info in sorted(by_field.items(), key=lambda x: x[1]['desc']):
-            # Format aliases: quote those with spaces, uppercase short ones
-            formatted = []
-            for a in sorted(info['aliases'], key=len):
-                if ' ' in a:
-                    formatted.append(f'"{a}"')
-                elif len(a) <= 3:
-                    formatted.append(a.upper())
-                else:
-                    formatted.append(a)
-            aliases = ', '.join(formatted)
-            print(f"  {aliases:<35} {field_id:<22} {info['desc']}")
-
-        print()
-        print(f"  Default field: {DEFAULT_WATCHER_FIELD.upper()}")
-        print(f"  Use -w all to list all watcher fields at once (list mode only).")
-        print()
-        print("  Aliases are case-insensitive. Full names must be quoted on command line.")
-        print("  Note: 'watchers' (W) uses the built-in Jira Watchers API.")
-        print()
-        print("  Use --custom-field ID to use an unlisted custom field.")
-        print()
-        sys.exit(0)
-
-    # Validate environment
+    # Validate environment (needed for -W runtime ID resolution too)
     if not JIRA_URL or not JIRA_API_TOKEN:
         print("Error: JIRA_SERVER_NAME and JIRA_ACC_TOKEN environment variables required."
               + (f" ({_JIRA_CFG_ERROR})" if _JIRA_CFG_ERROR else ""),
               file=sys.stderr)
         sys.exit(1)
 
-    # Resolve watcher field (case-insensitive lookup)
+    # Initialize client early so field IDs can be resolved from the live catalog.
+    client = JiraClient(JIRA_URL, JIRA_API_TOKEN)
+
     field_key = args.watcher_field.lower()
     all_fields = (field_key == 'all')  # Special case for -w all
+    required_names: Optional[Set[str]] = None
+    if not args.list_fields and not args.custom_field and not all_fields:
+        if field_key in _WATCHER_FIELD_NAMES:
+            required_names = {_WATCHER_FIELD_NAMES[field_key]}
+        elif not args.watcher_field.startswith('customfield_'):
+            # Unknown alias — still resolve catalog so -W-style hints stay useful,
+            # then fail in the alias lookup below.
+            required_names = None
 
+    watcher_fields = resolve_watcher_fields(client, required_names=required_names)
+
+    if args.list_fields:
+        print()
+        print("=" * 88)
+        print("AVAILABLE WATCHER FIELDS (resolved from live Jira)")
+        print("=" * 88)
+        print()
+        print(f"  {'Alias':<35} {'Field ID':<22} Display Name")
+        print(f"  {'-'*33:<35} {'-'*20:<22} {'-'*20}")
+
+        by_name: Dict[str, Dict[str, Any]] = {}
+        for alias, (field_id, display_name) in watcher_fields.items():
+            if display_name not in by_name:
+                by_name[display_name] = {'field_id': field_id, 'aliases': []}
+            by_name[display_name]['aliases'].append(alias)
+
+        for display_name, info in sorted(by_name.items(), key=lambda x: x[0]):
+            aliases = _format_field_aliases(info['aliases'])
+            print(f"  {aliases:<35} {info['field_id']:<22} {display_name}")
+
+        host_type = 'Cloud' if getattr(client.cfg, 'is_cloud', False) else 'Server/DC'
+        print()
+        print(f"  Host: {client.base_url} ({host_type})")
+        print(f"  Default field: {DEFAULT_WATCHER_FIELD.upper()}")
+        print(f"  Use -w all to list all watcher fields at once (list mode only).")
+        print()
+        print("  Aliases are case-insensitive. Full names must be quoted on command line.")
+        print("  Note: 'watchers' (W) uses the built-in Jira Watchers API.")
+        print("  Field IDs are discovered at runtime by display name.")
+        print()
+        print("  Use --custom-field ID to use an unlisted custom field.")
+        print()
+        sys.exit(0)
+
+    # Resolve watcher field (case-insensitive lookup)
     if all_fields:
         # Will iterate through all fields later
         custom_field = None
@@ -1140,8 +1379,8 @@ def main():
         # Direct custom field ID
         custom_field = args.custom_field
         field_name = f"Custom ({custom_field})"
-    elif field_key in WATCHER_FIELDS:
-        custom_field, field_name = WATCHER_FIELDS[field_key]
+    elif field_key in watcher_fields:
+        custom_field, field_name = watcher_fields[field_key]
     elif args.watcher_field.startswith('customfield_'):
         # Allow direct field ID via -w too
         custom_field = args.watcher_field
@@ -1183,9 +1422,6 @@ def main():
         issue_keys.extend(stdin_keys)
         if not args.quiet and stdin_keys:
             print(f"Loaded {len(stdin_keys)} issues from stdin", file=sys.stderr)
-
-    # Initialize client
-    client = JiraClient(JIRA_URL, JIRA_API_TOKEN)
 
     # From JQL
     if args.jql:
@@ -1264,7 +1500,7 @@ def main():
 
         # Get unique fields (dedupe by field_id)
         unique_fields = {}
-        for alias, (fid, fname) in WATCHER_FIELDS.items():
+        for alias, (fid, fname) in watcher_fields.items():
             if fid not in unique_fields:
                 unique_fields[fid] = fname
 
