@@ -10,6 +10,7 @@ Environment:
   JIRA_CLOUD_ID      optional: api.atlassian.com gateway id for scoped tokens
   JIRA_CA_BUNDLE / REQUESTS_CA_BUNDLE / SSL_CERT_FILE
   JIRA_INSECURE_SSL  optional: 1 disable TLS verify
+  JIRA_RESOLVE_USERS optional: 0 = do not rewrite assignee names to accountIds
   JIRA_STRICT_SSL    optional: 1 forbid Zscaler keyUsage auto-relax
 """
 
@@ -514,6 +515,117 @@ def delete(path_or_url: str, **kwargs: Any) -> requests.Response:
     return request("DELETE", path_or_url, **kwargs)
 
 
+# ---------------------------------------------------------------------------
+# JQL preparation: quote bare emails, resolve assignee/reporter names to
+# Cloud accountIds. Disable resolution with JIRA_RESOLVE_USERS=0.
+# ---------------------------------------------------------------------------
+import json as _json
+
+_QUOTED_RE = re.compile(r'"(?:[^"\\]|\\.)*"')
+_BARE_EMAIL_RE = re.compile(r"(?<![\w.@-])[\w.+'-]+@[\w-]+(?:\.[\w-]+)+(?![\w@-])")
+_USER_CLAUSE_RE = re.compile(
+    r"(?is)\b(assignee|reporter)\s+(not\s+)?in\s*\(((?:[^()\"]|\"[^\"]*\"|\w+\(\))*)\)"
+    r"|\b(assignee|reporter)\s*(!=|=)\s*(\"[^\"]+\"|[A-Za-z][\w.@'-]*)"
+)
+_ACCOUNT_ID_RE = re.compile(r"^(?:[0-9a-f]{24}|\d+:[0-9a-f-]{36}|qm:[\w:-]+)$", re.I)
+_USER_CACHE_TTL = 7 * 86400
+
+
+def quote_bare_emails(jql: str) -> str:
+    """Wrap unquoted e-mail addresses in quotes ('@' is reserved in JQL)."""
+    parts: List[str] = []
+    last = 0
+    for m in _QUOTED_RE.finditer(jql):
+        parts.append(_BARE_EMAIL_RE.sub(lambda e: f'"{e.group(0)}"', jql[last:m.start()]))
+        parts.append(m.group(0))
+        last = m.end()
+    parts.append(_BARE_EMAIL_RE.sub(lambda e: f'"{e.group(0)}"', jql[last:]))
+    return "".join(parts)
+
+
+def _user_cache_path() -> Path:
+    return Path(os.getenv("XDG_CACHE_HOME") or (Path.home() / ".cache")) / "jira-tools" / "jira_accounts.json"
+
+
+def _norm_person(text: str) -> str:
+    return re.sub(r"[\s._-]+", " ", (text or "").strip().lower())
+
+
+def lookup_account_id(name: str) -> Optional[str]:
+    """Resolve 'first.last' / 'First Last' / e-mail to one Cloud accountId, else None.
+    Order: e-mail local-part match, then a unique exact displayName."""
+    key = name.strip().lower()
+    path = _user_cache_path()
+    try:
+        cache = _json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        cache = {}
+    hit = cache.get(key)
+    if hit and hit.get("id") and (time.time() - hit.get("ts", 0)) < _USER_CACHE_TTL:
+        return hit["id"]
+    cands: Dict[str, Dict[str, Any]] = {}
+    for q in dict.fromkeys([name.strip(), name.strip().replace(".", " ")]):
+        try:
+            users = user_search(q, max_results=50)
+        except Exception:
+            return None
+        for u in users:
+            if u.get("accountId") and u.get("active", True) and u.get("accountType", "atlassian") == "atlassian":
+                cands[u["accountId"]] = u
+    local = key.split("@")[0]
+    by_email = [u for u in cands.values() if (u.get("emailAddress") or "").lower().split("@")[0] == local]
+    by_name = [u for u in cands.values() if _norm_person(u.get("displayName", "")) == _norm_person(name)]
+    chosen = by_email[0] if len(by_email) == 1 else (by_name[0] if len(by_name) == 1 else None)
+    if chosen is None:
+        n = len(by_email) or len(by_name)
+        print(f"[WARN] Could not resolve Jira user '{name}': "
+              f"{'ambiguous (%d matches)' % n if n else 'no match'} - left unchanged.", file=sys.stderr)
+        return None
+    cache[key] = {"id": chosen["accountId"], "name": chosen.get("displayName", ""), "ts": time.time()}
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(_json.dumps(cache, indent=1), encoding="utf-8")
+    except OSError:
+        pass
+    return chosen["accountId"]
+
+
+def prepare_jql(jql: str) -> str:
+    """Quote bare e-mails; on Cloud also rewrite assignee/reporter names to accountIds."""
+    # Repair shell-induced damage: '\@' escapes and a dangling AND/OR before ORDER BY.
+    jql = (jql or "").replace("\\@", "@")
+    jql = re.sub(r"(?i)\b(?:and|or)\s+(order\s+by\b)", r"\1", jql)
+    jql = re.sub(r"(?i)\s+(?:and|or)\s*$", "", jql)
+    jql = quote_bare_emails(jql)
+    cfg = load_config()
+    if not cfg.is_cloud or (os.getenv("JIRA_RESOLVE_USERS") or "1").strip().lower() in {"0", "false", "no", "off"}:
+        return jql
+    resolved: Dict[str, str] = {}
+
+    def conv(tok: str) -> str:
+        raw = tok.strip().strip('"')
+        low = raw.lower()
+        if (not raw or _ACCOUNT_ID_RE.match(raw) or low in {"empty", "null", "unassigned"}
+                or raw.endswith(")") or low.startswith("currentuser")):
+            return tok
+        aid = lookup_account_id(raw)
+        if aid:
+            resolved[raw] = aid
+            return f'"{aid}"'
+        return tok
+
+    def repl(m: "re.Match[str]") -> str:
+        if m.group(1):
+            toks = re.findall(r'"[^"]*"|[^,\s()]+(?:\(\))?', m.group(3))
+            return f"{m.group(1)} {'not ' if m.group(2) else ''}in ({', '.join(conv(t) for t in toks)})"
+        return f"{m.group(4)} {m.group(5)} {conv(m.group(6))}"
+
+    out = _USER_CLAUSE_RE.sub(repl, jql)
+    if resolved:
+        print(f"[INFO] Resolved {len(resolved)} Jira user(s) to accountId.", file=sys.stderr)
+    return out
+
+
 def search_issues(
     jql: str,
     *,
@@ -524,6 +636,7 @@ def search_issues(
 ) -> Dict[str, Any]:
     """Run a JQL search. Uses /rest/api/3/search/jql on Cloud; /rest/api/2/search elsewhere."""
     cfg = load_config()
+    jql = prepare_jql(jql)
     # Cloud enhanced search typically caps page size around 100.
     cloud_page_cap = 100
     if cfg.is_cloud:
@@ -605,6 +718,7 @@ def search_all_issues(
 ) -> List[Dict[str, Any]]:
     """Paginate through JQL results for Cloud (nextPageToken) and Server (startAt)."""
     cfg = load_config()
+    jql = prepare_jql(jql)
     issues: List[Dict[str, Any]] = []
     names: Optional[Dict[str, str]] = None
 
