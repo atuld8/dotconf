@@ -247,6 +247,40 @@ class JiraUpdateClient:
             raise RuntimeError("Failed to update {}: {} - {}".format(
                 issue_key, response.status_code, error_msg))
 
+    def set_assignee(self, issue_key, assignee_payload):
+        # type: (str, Dict[str, str]) -> bool
+        """
+        Assign via /assignee (not fields edit).
+
+        Many projects (including FI) omit assignee from the Edit screen, so
+        PUT .../issue/{key} with fields.assignee returns 400. The Assign Issue
+        API still works when the user has Assign Issues permission.
+        """
+        url = "{}/rest/api/2/issue/{}/assignee".format(self.base_url, issue_key)
+        response = self._request('PUT', url, json_data=assignee_payload)
+
+        if response.status_code == 204:
+            return True
+        else:
+            error_msg = response.text[:500]
+            try:
+                error_json = response.json()
+                if 'errors' in error_json:
+                    error_msg = json.dumps(error_json['errors'], indent=2)
+                elif 'errorMessages' in error_json:
+                    error_msg = "; ".join(error_json['errorMessages'])
+            except Exception:
+                pass
+            if response.status_code == 403:
+                raise RuntimeError(
+                    "Failed to assign {}: 403 - no Assign Issues permission "
+                    "on this project/issue (token can edit but not assign). "
+                    "Ask an FI admin/assignee with Assign Issues, or assign "
+                    "in the UI if you have that right there. Detail: {}".format(
+                        issue_key, error_msg or "{}"))
+            raise RuntimeError("Failed to assign {}: {} - {}".format(
+                issue_key, response.status_code, error_msg))
+
     def add_comment(self, issue_key, comment_body):
         # type: (str, str) -> bool
         """Add a comment to an issue."""
@@ -1006,14 +1040,18 @@ def perform_update(client, issue_key, updates, comment=None, dry_run=False, sile
         print("Nothing to update.", file=sys.stderr)
         return False
 
-    # Build the fields payload
+    # Build the fields payload. Assignee is applied via /assignee (screen-safe).
     fields_data = {}  # type: Dict[str, Any]
+    assignee_payload = None  # type: Optional[Dict[str, str]]
 
     for field_name, value in updates.items():
         try:
             canonical, defn = resolve_field_name(field_name)
             jira_key, formatted = format_field_value(client, issue_key, canonical, value, defn)
-            fields_data[jira_key] = formatted
+            if canonical == 'assignee':
+                assignee_payload = formatted
+            else:
+                fields_data[jira_key] = formatted
             if not silent:
                 print("  {} ({}) = {}".format(canonical, jira_key, formatted))
         except ValueError as e:
@@ -1022,7 +1060,12 @@ def perform_update(client, issue_key, updates, comment=None, dry_run=False, sile
 
     if dry_run:
         print("\n[DRY RUN] Would update {} with:".format(issue_key))
-        print(json.dumps({"fields": fields_data}, indent=2))
+        dry_payload = {}  # type: Dict[str, Any]
+        if fields_data:
+            dry_payload["fields"] = fields_data
+        if assignee_payload:
+            dry_payload["assignee"] = assignee_payload
+        print(json.dumps(dry_payload or {"fields": {}}, indent=2))
         if comment:
             print("\n[DRY RUN] Would add comment:")
             print("  {}".format(comment[:200]))
@@ -1042,8 +1085,17 @@ def perform_update(client, issue_key, updates, comment=None, dry_run=False, sile
             print("[FAIL] Update failed: {}".format(e), file=sys.stderr)
             success = False
 
-    # Add comment if provided
-    if comment and success:
+    if assignee_payload:
+        try:
+            client.set_assignee(issue_key, assignee_payload)
+            if not silent:
+                print("\n[OK] Assigned {} successfully".format(issue_key))
+        except RuntimeError as e:
+            print("[FAIL] Assign failed: {}".format(e), file=sys.stderr)
+            success = False
+
+    # Comment is independent of assign (Assign Issues != Add Comments).
+    if comment:
         try:
             client.add_comment(issue_key, comment)
             if not silent:
