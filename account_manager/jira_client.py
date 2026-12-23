@@ -5,6 +5,7 @@ Based on existing Jira integration patterns
 """
 
 import os
+import base64
 import requests
 import json
 from typing import Optional, Dict, Any, List
@@ -37,14 +38,75 @@ class JiraClient:
         if not self.jira_url or not self.api_token:
             raise ValueError("Jira URL and API token must be provided or set in environment")
 
-        # Setup headers
+        # Jira Cloud (*.atlassian.net): Basic auth with email:api_token.
+        # Jira Server/DC: Bearer personal access token.
+        self.is_cloud = bool(server_name) and server_name.lower().endswith('.atlassian.net')
+        if self.is_cloud:
+            email = os.getenv('JIRA_USER_EMAIL') or os.getenv('JIRA_EMAIL')
+            if not email:
+                raise ValueError("Jira Cloud requires JIRA_USER_EMAIL together with JIRA_ACC_TOKEN")
+            basic = base64.b64encode(f"{email}:{self.api_token}".encode()).decode()
+            auth = f'Basic {basic}'
+        else:
+            auth = f'Bearer {self.api_token}'
         self.headers = {
-            'Authorization': f'Bearer {self.api_token}',
+            'Authorization': auth,
+            'Accept': 'application/json',
             'Content-Type': 'application/json'
         }
 
         self.timeout = 20  # Default timeout in seconds
         self._field_id_cache = {}
+
+    @staticmethod
+    def _user_ident(user: Optional[Dict[str, Any]]) -> Optional[str]:
+        """Identify a user: Server/DC 'name' (username), Cloud 'accountId'."""
+        if not user:
+            return None
+        return user.get('name') or user.get('accountId')
+
+    class _Resp:
+        """Minimal response stand-in returned by _search()."""
+        def __init__(self, status_code: int, data: Dict[str, Any], text: str = ''):
+            self.status_code = status_code
+            self._data = data
+            self.text = text
+
+        def json(self):
+            return self._data
+
+    def _search(self, params: Dict[str, Any]) -> '_Resp':
+        """
+        JQL search that works on both flavours.
+        params: jql, maxResults, fields (comma separated string).
+        Cloud: POST /rest/api/3/search/jql (the old /rest/api/2/search was removed),
+        paged with nextPageToken. Server/DC: GET /rest/api/2/search.
+        """
+        if not self.is_cloud:
+            r = requests.get(f"{self.jira_url}/rest/api/2/search", headers=self.headers,
+                             params=params, timeout=self.timeout)
+            if r.status_code == 200:
+                return self._Resp(200, r.json(), r.text)
+            return self._Resp(r.status_code, {}, r.text)
+
+        wanted = int(params.get('maxResults') or 50)
+        fields = [f.strip() for f in str(params.get('fields') or '*navigable').split(',') if f.strip()]
+        issues: List[Dict[str, Any]] = []
+        token = None
+        while len(issues) < wanted:
+            body = {'jql': params['jql'], 'fields': fields, 'maxResults': min(100, wanted - len(issues))}
+            if token:
+                body['nextPageToken'] = token
+            r = requests.post(f"{self.jira_url}/rest/api/3/search/jql", headers=self.headers,
+                              json=body, timeout=self.timeout)
+            if r.status_code != 200:
+                return self._Resp(r.status_code, {}, r.text)
+            data = r.json()
+            issues.extend(data.get('issues', []))
+            token = data.get('nextPageToken')
+            if not token or data.get('isLast'):
+                break
+        return self._Resp(200, {'issues': issues})
 
     def get_field_id_by_name(self, field_name: str) -> Optional[str]:
         """
@@ -159,7 +221,7 @@ class JiraClient:
 
             if assignee:
                 # Return 'name' field (username)
-                return assignee.get('name')
+                return self._user_ident(assignee)
 
             return None
 
@@ -192,7 +254,7 @@ class JiraClient:
                 'key': issue_data.get('key'),
                 'summary': fields.get('summary'),
                 'status': status.get('name'),
-                'assignee': assignee.get('name') if assignee else None,
+                'assignee': self._user_ident(assignee),
                 'assignee_display_name': assignee.get('displayName') if assignee else None,
                 'assignee_email': assignee.get('emailAddress') if assignee else None,
                 'priority': priority.get('name') if priority else None,
@@ -218,7 +280,7 @@ class JiraClient:
         """
         try:
             url = f"{self.jira_url}/rest/api/2/issue/{issue_key}/assignee"
-            payload = {'name': assignee_name}
+            payload = {'accountId': assignee_name} if self.is_cloud else {'name': assignee_name}
 
             response = requests.put(
                 url,
@@ -330,14 +392,13 @@ class JiraClient:
             keys_str = ', '.join(issue_keys)
             jql = f'key in ({keys_str})'
 
-            url = f"{self.jira_url}/rest/api/2/search"
             params = {
                 'jql': jql,
                 'maxResults': len(issue_keys),
                 'fields': 'assignee'  # Only fetch assignee field for efficiency
             }
 
-            response = requests.get(url, headers=self.headers, params=params, timeout=self.timeout)
+            response = self._search(params)
 
             if response.status_code == 200:
                 data = response.json()
@@ -347,7 +408,7 @@ class JiraClient:
                     key = issue.get('key')
                     assignee = issue.get('fields', {}).get('assignee')
                     # Return 'name' field (username) - consistent with get_assignee()
-                    results[key] = assignee.get('name') if assignee else None
+                    results[key] = self._user_ident(assignee)
 
                 return results
             else:
@@ -371,14 +432,13 @@ class JiraClient:
             List of issue summaries or None
         """
         try:
-            url = f"{self.jira_url}/rest/api/2/search"
             params = {
                 'jql': f'assignee = "{assignee_name}" AND project = {self.project_key}',
                 'maxResults': max_results,
                 'fields': 'summary,status,priority,created,updated'
             }
 
-            response = requests.get(url, headers=self.headers, params=params, timeout=self.timeout)
+            response = self._search(params)
 
             if response.status_code == 200:
                 data = response.json()
@@ -404,7 +464,7 @@ class JiraClient:
 
             if response.status_code == 200:
                 user_data = response.json()
-                print(f"+ Connected to Jira as: {user_data.get('displayName')} ({user_data.get('name')})")
+                print(f"+ Connected to Jira as: {user_data.get('displayName')} ({self._user_ident(user_data)})")
                 return True
             else:
                 print(f"X Jira connection test failed: Status {response.status_code}")
@@ -459,14 +519,13 @@ class JiraClient:
             keys_str = ', '.join(fi_ids)
             jql = f'key in ({keys_str})'
 
-            url = f"{self.jira_url}/rest/api/2/search"
             params = {
                 'jql': jql,
                 'maxResults': len(fi_ids),
                 'fields': 'summary,status,priority,assignee,created,updated,description'
             }
 
-            response = requests.get(url, headers=self.headers, params=params, timeout=self.timeout)
+            response = self._search(params)
 
             if response.status_code == 200:
                 data = response.json()
@@ -483,7 +542,7 @@ class JiraClient:
                         'key': key,
                         'summary': fields.get('summary'),
                         'status': status.get('name') if status else None,
-                        'assignee': assignee.get('name') if assignee else None,
+                        'assignee': self._user_ident(assignee),
                         'assignee_display_name': assignee.get('displayName') if assignee else None,
                         'assignee_email': assignee.get('emailAddress') if assignee else None,
                         'priority': priority.get('name') if priority else None,
@@ -532,14 +591,13 @@ class JiraClient:
                 keys_str = ', '.join(batch)
                 jql = f'key in ({keys_str})'
 
-                url = f"{self.jira_url}/rest/api/2/search"
                 params = {
                     'jql': jql,
                     'maxResults': len(batch),
                     'fields': field
                 }
 
-                response = requests.get(url, headers=self.headers, params=params, timeout=self.timeout)
+                response = self._search(params)
 
                 if response.status_code == 200:
                     data = response.json()
@@ -586,12 +644,9 @@ class JiraClient:
         Returns:
             List of user dictionaries with accountId (key), displayName (name), emailAddress
         """
-        # Use the same API as j.getUserId.py: /rest/api/2/user/search?username=
+        # Cloud: /user/search?query=  (returns accountId). Server/DC: ?username=
         url = f"{self.jira_url}/rest/api/2/user/search"
-        params = {
-            'username': query,
-            'maxResults': max_results
-        }
+        params = {'query' if self.is_cloud else 'username': query, 'maxResults': max_results}
 
         try:
             response = requests.get(url, headers=self.headers, params=params, timeout=self.timeout)
@@ -601,8 +656,16 @@ class JiraClient:
                     users = response.json()
 
                     if users and isinstance(users, list):
-                        # Normalize to standard format matching j.getUserId.py fields:
-                        # user['key'], user['name'], user.get('emailAddress')
+                        if self.is_cloud:
+                            return [
+                                {
+                                    'accountId': u.get('accountId', ''),
+                                    'displayName': u.get('displayName', ''),
+                                    'emailAddress': u.get('emailAddress', '')
+                                }
+                                for u in users if u.get('active', True)
+                            ]
+                        # Server/DC: user['key'], user['name'], user.get('emailAddress')
                         return [
                             {
                                 'accountId': u.get('key', ''),       # key is the JIRA account ID

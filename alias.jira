@@ -19,15 +19,27 @@ fi
 
 export JIRA_ALIAS_EXTRA_OPT="--silent"
 
-alias j.2.get='function af.jira_rest_call() { REST_ARG=$1; shift; curl $JIRA_ALIAS_EXTRA_OPT -H "Authorization: Bearer $JIRA_ACC_TOKEN" "https://$JIRA_SERVER_NAME/rest/api/2/$REST_ARG" $@; }; af.jira_rest_call'
-alias j.3.get='function af.jira_rest_call() { REST_ARG=$1; shift; curl $JIRA_ALIAS_EXTRA_OPT -H "Authorization: Bearer $JIRA_ACC_TOKEN" "https://$JIRA_SERVER_NAME/rest/api/3/$REST_ARG" $@; }; af.jira_rest_call'
-alias j.2.post='function af.jira_rest_call() { REST_ARG=$1; shift; curl $JIRA_ALIAS_EXTRA_OPT -H "Authorization: Bearer $JIRA_ACC_TOKEN" -X POST -H "Content-Type:application/json" "https://$JIRA_SERVER_NAME/rest/api/2/$REST_ARG" -d $@; }; af.jira_rest_call'
-alias j.3.post='function af.jira_rest_call() { REST_ARG=$1; shift; curl $JIRA_ALIAS_EXTRA_OPT -H "Authorization: Bearer $JIRA_ACC_TOKEN" -X POST -H "Content-Type:application/json" "https://$JIRA_SERVER_NAME/rest/api/3/$REST_ARG" -d $@; }; af.jira_rest_call'
-alias j.2.put='function af.jira_rest_call() { REST_ARG=$1; shift; curl $JIRA_ALIAS_EXTRA_OPT -H "Authorization: Bearer $JIRA_ACC_TOKEN" -X PUT -H "Content-Type:application/json" "https://$JIRA_SERVER_NAME/rest/api/2/$REST_ARG" -d $@; }; af.jira_rest_call'
-alias j.3.put='function af.jira_rest_call() { REST_ARG=$1; shift; curl $JIRA_ALIAS_EXTRA_OPT -H "Authorization: Bearer $JIRA_ACC_TOKEN" -X PUT -H "Content-Type:application/json" "https://$JIRA_SERVER_NAME/rest/api/3/$REST_ARG" -d $@; }; af.jira_rest_call'
+# Auth header: Jira Cloud (*.atlassian.net) needs Basic email:api_token; Server/DC uses a Bearer PAT.
+# Re-run `j.authRefresh` after changing JIRA_ACC_TOKEN / JIRA_USER_EMAIL (j.tknupt does it for you).
+j.authRefresh() {
+  if [[ "$JIRA_SERVER_NAME" == *.atlassian.net ]]; then
+    export JIRA_AUTH_HEADER="Authorization: Basic $(printf '%s:%s' "$JIRA_USER_EMAIL" "$JIRA_ACC_TOKEN" | base64 | tr -d '\n')"
+  else
+    export JIRA_AUTH_HEADER="Authorization: Bearer ${JIRA_ACC_TOKEN:-NULL}"
+  fi
+}
+j.authRefresh
 
-alias jq.fmt.issue_basic_details='jq -jr '"'"'"JiraID:\t\t",.key,"\n\n", "Summary:\t",.fields.summary,"\n\n", "Assignee:\t",.fields.assignee.name,"\n\n", "Reporter:\t",.fields.reporter.name,"\n\n", "IssueType:\t",.fields.issuetype.name,"\n\n", "IssueStatus:\t",.fields.status.name,"\n\n", "Labels:\t\t",(.fields.labels|join (" , ")),"\n\n", "Description: \n--------------------------------------------------------------------------------------------\n",.fields.description,"\n--------------------------------------------------------------------------------------------\n"'"'"''
-alias jq.fmt.issue_basic_summary='jq -jr '"'"'"JiraID:\t\t",.key,"\n", "Summary:\t",.fields.summary,"\n", "Assignee:\t",.fields.assignee.name,"\n", "Reporter:\t",.fields.reporter.name,"\n", "IssueType:\t",.fields.issuetype.name,"\n", "IssueStatus:\t",.fields.status.name,"\n", "Labels:\t\t",(.fields.labels|join (" , ")),"\n", "\n--------------\n"'"'"''
+
+alias j.2.get='function af.jira_rest_call() { REST_ARG=$1; shift; curl $JIRA_ALIAS_EXTRA_OPT -H "$JIRA_AUTH_HEADER" "https://$JIRA_SERVER_NAME/rest/api/2/$REST_ARG" $@; }; af.jira_rest_call'
+alias j.3.get='function af.jira_rest_call() { REST_ARG=$1; shift; curl $JIRA_ALIAS_EXTRA_OPT -H "$JIRA_AUTH_HEADER" "https://$JIRA_SERVER_NAME/rest/api/3/$REST_ARG" $@; }; af.jira_rest_call'
+alias j.2.post='function af.jira_rest_call() { REST_ARG=$1; shift; curl $JIRA_ALIAS_EXTRA_OPT -H "$JIRA_AUTH_HEADER" -X POST -H "Content-Type:application/json" "https://$JIRA_SERVER_NAME/rest/api/2/$REST_ARG" -d $@; }; af.jira_rest_call'
+alias j.3.post='function af.jira_rest_call() { REST_ARG=$1; shift; curl $JIRA_ALIAS_EXTRA_OPT -H "$JIRA_AUTH_HEADER" -X POST -H "Content-Type:application/json" "https://$JIRA_SERVER_NAME/rest/api/3/$REST_ARG" -d $@; }; af.jira_rest_call'
+alias j.2.put='function af.jira_rest_call() { REST_ARG=$1; shift; curl $JIRA_ALIAS_EXTRA_OPT -H "$JIRA_AUTH_HEADER" -X PUT -H "Content-Type:application/json" "https://$JIRA_SERVER_NAME/rest/api/2/$REST_ARG" -d $@; }; af.jira_rest_call'
+alias j.3.put='function af.jira_rest_call() { REST_ARG=$1; shift; curl $JIRA_ALIAS_EXTRA_OPT -H "$JIRA_AUTH_HEADER" -X PUT -H "Content-Type:application/json" "https://$JIRA_SERVER_NAME/rest/api/3/$REST_ARG" -d $@; }; af.jira_rest_call'
+
+alias jq.fmt.issue_basic_details='jq -jr '"'"'"JiraID:\t\t",.key,"\n\n", "Summary:\t",.fields.summary,"\n\n", "Assignee:\t",(.fields.assignee | .name // .displayName),"\n\n", "Reporter:\t",(.fields.reporter | .name // .displayName),"\n\n", "IssueType:\t",.fields.issuetype.name,"\n\n", "IssueStatus:\t",.fields.status.name,"\n\n", "Labels:\t\t",(.fields.labels|join (" , ")),"\n\n", "Description: \n--------------------------------------------------------------------------------------------\n",.fields.description,"\n--------------------------------------------------------------------------------------------\n"'"'"''
+alias jq.fmt.issue_basic_summary='jq -jr '"'"'"JiraID:\t\t",.key,"\n", "Summary:\t",.fields.summary,"\n", "Assignee:\t",(.fields.assignee | .name // .displayName),"\n", "Reporter:\t",(.fields.reporter | .name // .displayName),"\n", "IssueType:\t",.fields.issuetype.name,"\n", "IssueStatus:\t",.fields.status.name,"\n", "Labels:\t\t",(.fields.labels|join (" , ")),"\n", "\n--------------\n"'"'"''
 alias jq.fmt.comments='jq '"'"'[.fields.comment.comments[].body]'"'"''
 jq.vrfy() {
     if [[ $# -gt 0 ]]; then
@@ -58,8 +70,8 @@ alias j.getCmtsRev='function af.jira_get_comments() { j.2.get issue/$1/comment |
 alias j.jql.qry='PY3_BIN=$(command -v python3 || command -v python || command -v python3.*); $PY3_BIN ~/.vim/jira/j.printJQLResultInTableFormat..oJql.py --excludeCols Labels'
 alias j.jql.sfdcl='function af.jira() { PY3_BIN=$(command -v python3 || command -v python || command -v python3.*); local query="$1"; $PY3_BIN ~/.vim/jira/j.printJQLResultInTableFormat..oJql.py --excludeCols Labels '"'"'"Salesforce Case Link" ~ "'"'"'$query'"'"'"'"'"'; }; af.jira'
 
-alias j.tknvrfy='curl $JIRA_ALIAS_EXTRA_OPT -H "Authorization: Bearer ${JIRA_ACC_TOKEN:-NULL}" -X GET https://$JIRA_SERVER_NAME/rest/api/2/myself | { output=`cat -`; if egrep -q "xml version|doctype html" <<<"$output"; then if egrep -q "doctype html" <<<"$output"; then XMLLINT_ARG="--html"; fi; echo "$output" | xmllint $XMLLINT_ARG --format -; else echo "$output" | jq .; fi; }'
-alias j.tknupt='read -sp "Enter Jira Access Token (Hidden): " JIRA_ACC_TOKEN; export JIRA_ACC_TOKEN'
+alias j.tknvrfy='curl $JIRA_ALIAS_EXTRA_OPT -H "$JIRA_AUTH_HEADER" -X GET https://$JIRA_SERVER_NAME/rest/api/2/myself | { output=`cat -`; if egrep -q "xml version|doctype html" <<<"$output"; then if egrep -q "doctype html" <<<"$output"; then XMLLINT_ARG="--html"; fi; echo "$output" | xmllint $XMLLINT_ARG --format -; else echo "$output" | jq .; fi; }'
+alias j.tknupt='read -sp "Enter Jira Access Token (Hidden): " JIRA_ACC_TOKEN; export JIRA_ACC_TOKEN; j.authRefresh'
 
 alias j.userInEpic='echo -e "Users: $JIRA_EPIC_USERS_LIST\n\n"; IFS="," read -r -a users <<< "$JIRA_EPIC_USERS_LIST"; for user in "${users[@]}"; do $MVP/jira/j.getUserId.py "$user"; done | awk '"'"'BEGIN {print "Key               Name              Email-Address";print "----------------  ----------------  ----------------------------";} /@/ {printf "%-18s%-18s%-30s\n", $1, $2, $3}'"'"''
 

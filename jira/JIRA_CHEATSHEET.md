@@ -344,6 +344,10 @@ FI-12347
 }
 ```
 
+> Users are identified differently per flavour. Jira Server/DC: `{"name": "john.doe"}`.
+> Jira Cloud (`*.atlassian.net`): `{"accountId": "<accountId>"}` (find it with `j.getUserId.py`).
+> Watchers (`POST issue/KEY/watchers`) take the same identifier as a bare JSON string: username on Server/DC, accountId on Cloud.
+
 ---
 
 ## Common JQL Patterns

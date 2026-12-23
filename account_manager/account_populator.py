@@ -160,11 +160,25 @@ class AccountPopulator:
             if not jira_assignee:
                 return None
 
-            # Use provided etrack_user_id or assume same as jira
-            etrack_id = etrack_user_id or jira_assignee
+            # Infer email format from the Jira username. Jira Cloud has no
+            # username (jira_assignee is an opaque accountId), so use the
+            # email local part when Jira exposes it, else the display name.
+            name_hint = jira_assignee
+            if getattr(self.jira_client, 'is_cloud', False):
+                summary = self.jira_client.get_issue_summary(fi_id) or {}
+                email = summary.get('assignee_email')
+                display = summary.get('assignee_display_name') or ''
+                name_hint = (email.split('@')[0] if email
+                             else display.strip().lower().replace(' ', '.')) or None
+                if not name_hint:
+                    print(f"Warning: cannot infer a username for {fi_id} assignee on Jira Cloud "
+                          f"(email hidden, no display name)")
+                    return None
 
-            # Infer email format from jira username
-            email_username = jira_assignee.replace('_', '.')
+            # Use provided etrack_user_id or assume same as the inferred name
+            etrack_id = etrack_user_id or name_hint
+
+            email_username = name_hint.replace('_', '.')
 
             account = AccountData(
                 etrack_user_id=etrack_id,

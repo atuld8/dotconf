@@ -5,7 +5,16 @@ set -euo pipefail
 # Configuration (edit once)
 # =========================
 JIRA_BASE_URL="https://$JIRA_SERVER_NAME"
-JIRA_API="/rest/api/2/search"
+# Jira Cloud (*.atlassian.net): Basic email:token + /rest/api/3/search/jql. Server/DC: Bearer PAT + /rest/api/2/search.
+if [[ "$JIRA_SERVER_NAME" == *.atlassian.net ]]; then
+  : "${JIRA_USER_EMAIL:?JIRA_USER_EMAIL is required for Jira Cloud}"
+  JIRA_AUTH_HEADER="Authorization: Basic $(printf '%s:%s' "$JIRA_USER_EMAIL" "$JIRA_ACC_TOKEN" | base64 | tr -d '\n')"
+  JIRA_SEARCH_API="/rest/api/3/search/jql"
+else
+  JIRA_AUTH_HEADER="Authorization: Bearer $JIRA_ACC_TOKEN"
+  JIRA_SEARCH_API="/rest/api/2/search"
+fi
+JIRA_API="$JIRA_SEARCH_API"
 
 DEFAULT_FIELDS=("key" "summary" "status" "assignee")
 
@@ -82,7 +91,7 @@ log "Endpoint   : $JIRA_BASE_URL$JIRA_API"
 # Execute request
 # =========================
 RESPONSE=$(curl -sS -w "\nHTTP_CODE=%{http_code}\n" \
-  -H "Authorization: Bearer $JIRA_ACC_TOKEN" \
+  -H "$JIRA_AUTH_HEADER" \
   -H "Content-Type: application/json" \
   -X POST \
   "$JIRA_BASE_URL$JIRA_API" \
